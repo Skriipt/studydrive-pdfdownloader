@@ -8,6 +8,14 @@ const root = path.join(__dirname, '..', 'extension');
 const PAGE = 'https://www.studydrive.net/de/doc/example/123';
 const SOURCE = 'https://cdn.studydrive.net/d/prod/documents/123/teaser/123.pdf?token=fixture';
 const PDF = '%PDF-1.7\n1 0 obj\n<<>>\nendobj\nstartxref\n0\n%%EOF\n';
+const NON_PDF_BASE64 = btoa('x'.repeat(PDF.length));
+const REJECTED_RESPONSES = [
+  [206, {}, 'partial'],
+  [200, { 'content-range': 'bytes 0-10/20' }, 'partial'],
+  [200, { 'content-range': '' }, 'partial'],
+  [403, {}, 'http'],
+  [200, { 'content-length': String(41 * 1024 * 1024) }, 'tooLarge']
+];
 const record = () => ({ id: 123, filename: 'Lecture "Part 1".pdf', file_preview: SOURCE });
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
@@ -33,7 +41,7 @@ function environment(extra = {}) {
   class XHR extends EventTarget {
     open() {}
     send() {}
-    getResponseHeader(name) { return this.headers?.[name.toLowerCase()] || null; }
+    getResponseHeader(name) { return this.headers?.[name.toLowerCase()] ?? null; }
     complete() {
       this.readyState = 4;
       this.dispatchEvent(new Event('readystatechange'));
@@ -91,13 +99,55 @@ test('metadata follows the numeric document ID and keeps escaped filenames intac
   assert.equal(utils.getDocumentId(PAGE), '123');
   assert.equal(utils.getDocumentId('https://example.org/de/doc/example/123'), '');
   assert.equal(utils.getDocumentMetadata({ ...record(), id: 456 }, PAGE), null);
+  for (const id of [[123], { toString: null }]) {
+    assert.equal(utils.getDocumentMetadata({ ...record(), id }, PAGE), null);
+  }
   const metadata = utils.getDocumentMetadata(record(), PAGE);
   assert.equal(metadata.filename, 'Lecture -Part 1-.pdf');
   assert.equal(metadata.sourceUrl, SOURCE);
   assert.equal(utils.getDocumentMetadata({ ...record(), file_preview: 'https://evil.example/pdf' }, PAGE), null);
+  const expanded = 'https://cdn.studydrive.net/' + 'ä'.repeat(800);
+  assert.equal(utils.normalizeSourceUrl(expanded), '', 'encoded URL must fit the same limit on the next validation');
   assert.equal(utils.sanitizeFilename('CON.pdf'), '_CON.pdf');
   assert.equal(utils.sanitizeFilename('.pdf'), 'studydrive-document.pdf');
+  assert.equal(utils.sanitizeFilename('. .Notes.pdf'), 'Notes.pdf');
   assert.ok(new TextEncoder().encode(utils.sanitizeFilename('😀'.repeat(200) + '.pdf')).length <= 180);
+});
+
+test('a late filename preserves both the in-flight and completed preview, but a new source clears it', async () => {
+  const { context, intervals } = environment();
+  delete context.sdWindow.document.filename;
+  load(context, 'inject.js');
+  const pending = context.fetch(SOURCE);
+  context.sdWindow.document.filename = 'First.docx';
+  await pending; await tick();
+  assert.equal(status(context).state, 'ready');
+  assert.equal((await exportPdf(context)).filename, 'First.pdf');
+
+  const exporting = exportPdf(context);
+  context.sdWindow.document.filename = '. .Notes.pdf';
+  intervals[0]();
+  assert.equal((await exporting).errorCode, 'changed');
+  const renamed = await exportPdf(context);
+  assert.equal(renamed.filename, 'Notes.pdf');
+  assert.equal(atob(renamed.base64), PDF);
+
+  context.sdWindow.document.file_preview = SOURCE + '&revision=2';
+  assert.equal(status(context).state, 'waiting');
+  assert.equal((await exportPdf(context)).errorCode, 'changed');
+});
+
+test('unreadable metadata cannot block page requests or leave an old capture ready', async () => {
+  const { context, XHR } = environment();
+  load(context, 'inject.js');
+  await context.fetch(SOURCE); await tick();
+  assert.equal(status(context).state, 'ready');
+  context.sdWindow = { get document() { throw new Error('fixture metadata unavailable'); } };
+  assert.equal(await (await context.fetch('/other')).text(), PDF);
+  const xhr = new XHR();
+  xhr.open('GET', '/other'); xhr.send();
+  assert.equal(status(context).state, 'waiting');
+  assert.equal((await exportPdf(context)).errorCode, 'changed');
 });
 
 test('PDF validation requires a complete tail and valid bounded Base64', () => {
@@ -107,8 +157,8 @@ test('PDF validation requires a complete tail and valid bounded Base64', () => {
   const base64 = btoa(PDF);
   assert.equal(utils.validatePdfBase64(base64, PDF.length), null);
   assert.ok(utils.validatePdfBase64(base64, PDF.length + 1));
-  assert.ok(utils.validatePdfBase64('not-base64!', 10));
-  assert.ok(utils.validatePdfBase64(btoa('not a PDF'), 9));
+  assert.match(utils.validatePdfBase64('!' + base64.slice(1), PDF.length), /encoding/);
+  assert.match(utils.validatePdfBase64(NON_PDF_BASE64, PDF.length), /complete PDF/);
   assert.ok(utils.MAX_BASE64_LENGTH + 8192 < 64 * 1024 * 1024);
   assert.equal(utils.parseEventDetail('[]'), null);
 });
@@ -118,9 +168,9 @@ test('fetch returns before capture completes and exports the same complete bytes
   const response = new Response(new ReadableStream({ start(value) { controller = value; } }), {
     headers: { 'content-type': 'application/pdf' }
   });
-  const { context } = environment({ fetch: async () => response });
+  const { context } = environment({ document: { baseURI: new URL('.', SOURCE).href }, fetch: async () => response });
   load(context, 'inject.js');
-  assert.equal(await context.fetch(SOURCE), response);
+  assert.equal(await context.fetch('123.pdf?token=fixture'), response);
   assert.notEqual(status(context).state, 'ready');
   controller.enqueue(new TextEncoder().encode(PDF)); controller.close();
   assert.equal(await response.text(), PDF);
@@ -130,15 +180,7 @@ test('fetch returns before capture completes and exports the same complete bytes
   assert.equal(result.filename, 'Lecture -Part 1-.pdf');
 });
 
-test('partial responses, unrelated files and stale document requests never become downloadable', async () => {
-  const { context } = environment({ fetch: async () => new Response(PDF, {
-    status: 206, headers: { 'content-type': 'application/pdf', 'content-range': 'bytes 0-50/100' }
-  }) });
-  load(context, 'inject.js');
-  await context.fetch(SOURCE); await tick();
-  assert.equal(status(context).state, 'error');
-  assert.ok((await exportPdf(context)).error);
-
+test('a late response for the previous document cannot become downloadable', async () => {
   let release;
   const stale = environment({ fetch: () => new Promise(resolve => { release = resolve; }) });
   load(stale.context, 'inject.js');
@@ -148,19 +190,29 @@ test('partial responses, unrelated files and stale document requests never becom
   release(new Response(PDF, { headers: { 'content-type': 'application/pdf' } }));
   await pending; await tick();
   assert.notEqual(status(stale.context).state, 'ready');
-  assert.ok((await exportPdf(stale.context, { documentId: '456' })).error);
+  assert.equal((await exportPdf(stale.context, { documentId: '456' })).errorCode, 'changed');
 });
 
-test('an unrelated PDF does not replace the current capture', async () => {
-  const { context } = environment(); load(context, 'inject.js');
-  await context.fetch(SOURCE); await tick(); await tick();
-  await context.fetch('https://cdn.studydrive.net/other.pdf'); await tick();
+test('an unrelated PDF cannot create or replace a capture', async () => {
+  const { context, XHR } = environment(); load(context, 'inject.js');
+  const other = 'https://cdn.studydrive.net/other.pdf';
+  await context.fetch(other); await tick();
+  // XHR.open stringifies a Request instead of using its URL as fetch does.
+  const xhr = new XHR();
+  xhr.open('GET', new Request(SOURCE)); xhr.send();
+  xhr.status = 200;
+  xhr.response = new TextEncoder().encode(PDF).buffer;
+  xhr.complete();
+  assert.equal(status(context).state, 'waiting');
+  await context.fetch(SOURCE); await tick();
+  assert.equal((await exportPdf(context, { documentId: '999' })).errorCode, 'changed');
+  await context.fetch(other); await tick();
   assert.equal((await exportPdf(context)).sourceUrl, SOURCE);
   assert.equal(status(context).state, 'ready');
 });
 
-test('HTTP failures and oversized declared bodies are rejected before cloning', async () => {
-  for (const [httpStatus, headers] of [[403, {}], [200, { 'content-length': String(41 * 1024 * 1024) }]]) {
+test('partial, failed and oversized responses report the same error on export without cloning', async () => {
+  for (const [httpStatus, headers, code] of REJECTED_RESPONSES) {
     let clones = 0;
     const response = new Response(PDF, { status: httpStatus, headers });
     const original = response.clone.bind(response);
@@ -168,7 +220,10 @@ test('HTTP failures and oversized declared bodies are rejected before cloning', 
     const { context } = environment({ fetch: async () => response });
     load(context, 'inject.js');
     assert.equal(await context.fetch(SOURCE), response);
-    assert.equal(status(context).state, 'error');
+    const failure = status(context);
+    assert.equal(failure.state, 'error');
+    assert.equal(failure.errorCode, code);
+    assert.equal((await exportPdf(context)).errorCode, code);
     assert.equal(clones, 0);
     assert.equal(await response.text(), PDF);
   }
@@ -184,6 +239,15 @@ test('network failures remain visible without changing the page fetch rejection'
   const xhr = new XHR(); xhr.open('GET', SOURCE); xhr.send();
   xhr.dispatchEvent(new Event('timeout'));
   assert.equal(status(context).state, 'error');
+});
+
+test('observing fetch leaves the viewer’s request options untouched', async () => {
+  const { context } = environment({ fetch: async (_url, init) => new Response(init.method) });
+  load(context, 'inject.js');
+  let reads = 0;
+  const response = await context.fetch('/other', { get method() { reads++; return 'POST'; } });
+  assert.equal(reads, 1);
+  assert.equal(await response.text(), 'POST');
 });
 
 test('oversized streams are cancelled without consuming or breaking the page response', async () => {
@@ -211,7 +275,7 @@ test('late metadata becomes ready and navigation clears it, including navigation
   assert.notEqual(status(context).state, 'ready');
 });
 
-test('XHR reuse has one ready-state listener; rejected Blob reads become visible errors', async () => {
+test('XHR reuse has one ready-state listener', async () => {
   const { context, XHR } = environment();
   load(context, 'inject.js');
   const xhr = new XHR(); let added = 0;
@@ -223,11 +287,23 @@ test('XHR reuse has one ready-state listener; rejected Blob reads become visible
   await tick();
   assert.equal(added, 1);
   assert.equal(status(context).state, 'ready');
-  const bad = new XHR(); bad.status = 200; bad.headers = xhr.headers;
-  bad.response = new Blob([PDF]); bad.response.arrayBuffer = async () => { throw new Error('fixture read error'); };
-  context.history.replaceState(null, '', '/de'); context.history.replaceState(null, '', PAGE);
-  bad.open('GET', SOURCE); bad.send(); bad.complete(); await tick();
-  assert.equal(status(context).state, 'error');
+});
+
+test('reader errors keep preview URLs out of error messages and logs', async () => {
+  const warnings = [];
+  const { context, XHR } = environment({ console: { warn: (...args) => warnings.push(args.join(' ')) } });
+  load(context, 'inject.js');
+  const xhr = new XHR();
+  xhr.status = 200;
+  xhr.response = new Blob([PDF]);
+  xhr.response.arrayBuffer = async () => { throw new Error('Cannot read ' + SOURCE); };
+  xhr.open('GET', SOURCE); xhr.send(); xhr.complete(); await tick();
+  const failure = status(context);
+  assert.equal(failure.state, 'error');
+  assert.equal(failure.errorCode, 'readFailed');
+  assert.ok(!warnings.join(' ').includes(SOURCE));
+  assert.ok(!failure.error.includes(SOURCE));
+  assert.ok(!(await exportPdf(context)).error.includes(SOURCE));
 });
 
 test('XHR capture owns its bytes after the viewer changes or transfers the response', async () => {
@@ -279,13 +355,12 @@ test('a complete overlapping preview replaces a failed capture without consuming
 });
 
 test('unsupported overlapping responses leave an active complete preview capture alone', async () => {
-  for (const [httpStatus, headers] of [[206, { 'content-range': 'bytes 0-10/20' }], [403, {}],
-    [200, { 'content-length': String(41 * 1024 * 1024) }]]) {
+  for (const [httpStatus, headers] of REJECTED_RESPONSES) {
     let controller;
     let requests = 0;
     const { context } = environment({ fetch: async () => ++requests === 1 ?
       new Response(new ReadableStream({ start(value) { controller = value; } })) :
-      new Response(PDF, { status: httpStatus, headers }) });
+      new Response(PDF.replace('1.7', '1.6'), { status: httpStatus, headers }) });
     load(context, 'inject.js');
     const first = await context.fetch(SOURCE);
     await context.fetch(SOURCE);
@@ -295,6 +370,26 @@ test('unsupported overlapping responses leave an active complete preview capture
     await tick(); await tick();
     assert.equal(atob((await exportPdf(context)).base64), PDF);
   }
+});
+
+test('HEAD probes do not cancel a pending GET of the same preview', async () => {
+  let controller;
+  const { context, XHR } = environment({ fetch: async (input, init) => (init?.method ?? input.method) === 'HEAD' ?
+    new Response(null) : new Response(new ReadableStream({ start(value) { controller = value; } })) });
+  load(context, 'inject.js');
+  const head = new Request(SOURCE, { method: 'HEAD' });
+  const page = await context.fetch(head, { method: 'GET' });
+  assert.equal((await context.fetch(head)).body, null);
+  assert.equal((await context.fetch(SOURCE, { method: 'HEAD' })).body, null);
+  assert.equal(status(context).state, 'loading');
+  const xhr = new XHR();
+  xhr.open('GET', SOURCE); xhr.send(); xhr.dispatchEvent(new Event('abort'));
+  xhr.open('head', SOURCE); xhr.send(); xhr.status = 200; xhr.complete();
+  assert.equal(status(context).state, 'loading');
+  controller.enqueue(new TextEncoder().encode(PDF)); controller.close();
+  assert.equal(await page.text(), PDF);
+  await tick();
+  assert.equal(atob((await exportPdf(context)).base64), PDF);
 });
 
 function events() {
@@ -356,7 +451,7 @@ function background({ receiver } = {}) {
 
 test('the privileged download boundary rejects forged data, paths, sizes and senders', async () => {
   const bg = background();
-  for (const change of [{ base64: btoa('not a PDF'), size: 9 }, { filename: '../escape.pdf' },
+  for (const change of [{ base64: NON_PDF_BASE64 }, { filename: '../escape.pdf' },
     { size: PDF.length + 1 }, { documentId: '456' }, { sourceUrl: 'https://evil.example/file.pdf' }]) {
     const result = await bg.send(change);
     assert.ok(result.error);
@@ -385,6 +480,7 @@ test('badge status is accepted only from the top frame of a StudyDrive document 
   bg.status('ready', { ...bg.sender, url: 'https://www.studydrive.net/de' });
   bg.status('ready', { ...bg.sender, tab: undefined });
   bg.status('downloading');
+  bg.status(['ready']);
   assert.equal(bg.badges.length, 0);
   bg.status('ready');
   assert.deepEqual(bg.badges.find(call => call.name === 'text'), { name: 'text', tabId: 42, text: 'PDF' });
@@ -585,7 +681,7 @@ test('UI rejects forged non-PDF results and supports retry after timeout without
   let request;
   view.context.addEventListener('sd-export-pdf', event => { request = JSON.parse(event.detail); });
   let pending = view.button().listeners.click({ isTrusted: true });
-  dispatch(view.context, 'sd-export-result', { ...request, base64: btoa('not a PDF'), size: PDF.length, filename: 'Lecture.pdf' });
+  dispatch(view.context, 'sd-export-result', { ...request, base64: NON_PDF_BASE64, size: PDF.length, filename: 'Lecture.pdf' });
   await pending;
   assert.equal(view.downloads().length, 0);
   assert.equal(view.tone(), 'error');
@@ -598,7 +694,9 @@ test('UI rejects forged non-PDF results and supports retry after timeout without
   assert.match(view.message(), /timed out/i);
   pending = view.button().listeners.click({ isTrusted: true });
   assert.equal(view.disabled(), true);
-  dispatch(view.context, 'sd-export-result', { ...request, base64: btoa(PDF), size: PDF.length, filename: 'Lecture.pdf' });
+  // Extra page fields must not impersonate a successful response from the worker.
+  dispatch(view.context, 'sd-export-result', { ...request, base64: btoa(PDF), size: PDF.length,
+    filename: 'Lecture.pdf', code: 'ignored', started: true });
   await pending;
   assert.equal(view.downloads().length, 1);
   assert.deepEqual([...view.timers.values()].map(entry => entry.delay), [4000]);
@@ -669,8 +767,10 @@ test('capture errors are actionable: reload when it may help, unavailable when i
   await view.button().listeners.click({ isTrusted: true });
   assert.equal(view.reloads(), 1);
 
-  view.statusEvent({ state: 'error', size: 0, errorCode: 'toString', error: 'x'.repeat(2000) });
-  assert.match(view.message(), /could not be read/i);
+  for (const errorCode of ['toString', ['partial']]) {
+    view.statusEvent({ state: 'error', size: 0, errorCode, error: 'x'.repeat(2000) });
+    assert.match(view.message(), /could not be read/i);
+  }
   assert.equal(view.body.find(node => node.tagName === 'CODE').textContent.length, 512);
 });
 
@@ -772,17 +872,6 @@ test('capture status carries progress and stable error codes from the page world
   controller.close(); await tick(); await tick();
   assert.equal(updates.at(-1).state, 'error');
   assert.equal(updates.at(-1).errorCode, 'incomplete');
-
-  for (const [httpStatus, headers, code] of [[206, { 'content-range': 'bytes 0-1/2' }, 'partial'], [403, {}, 'http'],
-    [200, { 'content-length': String(41 * 1024 * 1024) }, 'tooLarge']]) {
-    const env = environment({ fetch: async () => new Response(PDF, { status: httpStatus, headers }) });
-    load(env.context, 'inject.js');
-    await env.context.fetch(SOURCE);
-    assert.equal(status(env.context).errorCode, code);
-    assert.equal((await exportPdf(env.context)).errorCode, code);
-  }
-  const changed = environment(); load(changed.context, 'inject.js');
-  assert.equal((await exportPdf(changed.context, { documentId: '999' })).errorCode, 'changed');
 });
 
 const locales = Object.fromEntries(['en', 'de'].map(lang =>

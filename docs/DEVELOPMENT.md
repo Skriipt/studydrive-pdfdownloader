@@ -6,6 +6,7 @@ For installation and usage, see the [README](../README.md).
 
 - Scripts run on `https://www.studydrive.net/*` so navigation from the homepage to a document also works without reloading the tab. Controls and capture are restricted to document routes.
 - The current document is identified by its numeric URL ID and `sdWindow.document.id`. The filename and exact preview URL come from that same record; unrelated PDF responses are ignored.
+- A filename update keeps the captured bytes and cancels any export using the old name. A document or preview URL change clears the capture. A `HEAD` request for the same URL leaves an active preview alone.
 - Only complete HTTP 200 preview responses up to **40 MiB** are exported. Partial/range responses (`206` or `Content-Range`) are rejected, not assembled or fetched again. PDF header and end markers are sanity checks, not a full PDF parser.
 - The saved file is the **loaded preview PDF**, which may have fewer pages than the original document.
 - Capture covers `fetch` and binary/blob XHR responses in the top-level page. Requests made inside workers or separate frames are not captured.
@@ -25,7 +26,7 @@ For installation and usage, see the [README](../README.md).
 | No controls on a document page | Confirm the URL is on `www.studydrive.net` with a numeric document ID. Check extension site access and reload the tab. If you hid the controls, click the toolbar icon. |
 | Shortcut does nothing | Check or assign it at `chrome://extensions/shortcuts`. It only acts on StudyDrive document tabs. |
 
-Friendly messages are localized (English and German, following the browser language). **Technical details** below an error shows the original technical message. Capture errors are logged in the page's developer console with the `[SD]` prefix. Filenames, PDF contents and signed preview URLs are not logged by the extension.
+Friendly messages follow the browser language (English or German). **Technical details** shows a diagnostic for the error. Capture warnings in the developer console start with `[SD]`. The extension uses a generic diagnostic for unexpected reader errors because the underlying message may include a signed preview URL.
 
 ## Security boundary
 

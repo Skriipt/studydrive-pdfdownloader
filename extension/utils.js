@@ -21,7 +21,7 @@
       if (url.protocol !== 'https:' || url.username || url.password || url.port ||
           !(url.hostname === 'studydrive.net' || url.hostname.endsWith('.studydrive.net'))) return '';
       url.hash = '';
-      return url.href;
+      return url.href.length <= 4096 ? url.href : '';
     } catch {
       return '';
     }
@@ -32,7 +32,7 @@
       .replace(/[<>:"/\\|?*\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]+/g, '-')
       .replace(/\s+/g, ' ').replace(/-+/g, '-').trim()
       .replace(/\.(pdf|docx?|pptx?|xlsx?|txt|rtf)$/i, '')
-      .replace(/^\.+|[. ]+$/g, '').trim();
+      .replace(/^[. ]+|[. ]+$/g, '');
     if (!stem) return DEFAULT_FILENAME;
     if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(stem)) stem = '_' + stem;
     // Bound UTF-8 bytes, preserving whole Unicode characters and the extension.
@@ -49,7 +49,9 @@
 
   function getDocumentMetadata(record, pageUrl) {
     const documentId = getDocumentId(pageUrl);
-    if (!documentId || !record || String(record.id) !== documentId) return null;
+    if (!documentId || !record) return null;
+    const id = record.id;
+    if ((typeof id !== 'string' && !Number.isSafeInteger(id)) || String(id) !== documentId) return null;
     const sourceUrl = normalizeSourceUrl(record.file_preview);
     if (!sourceUrl) return null;
     return { documentId, sourceUrl, filename: sanitizeFilename(record.filename) };
