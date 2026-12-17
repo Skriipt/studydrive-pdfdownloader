@@ -42,7 +42,7 @@
 
   // Codes come from the page world or the background; only known codes select a message.
   function errorInfo(code, detail, fallback = 'readFailed') {
-    return { code: Object.hasOwn(ERROR_MESSAGES, code) ? code : fallback,
+    return { code: typeof code === 'string' && Object.hasOwn(ERROR_MESSAGES, code) ? code : fallback,
       detail: typeof detail === 'string' ? detail.slice(0, 512) : '' };
   }
 
@@ -259,7 +259,7 @@
           return;
         }
         const error = utils.validatePdfBase64(detail.base64, detail.size);
-        finish(error ? errorInfo('invalidData', error) : detail);
+        finish(error ? errorInfo('invalidData', error) : { base64: detail.base64 });
       }
       cancelExport = () => finish(errorInfo('changed', 'The document changed.'));
       window.addEventListener('sd-export-result', handler);

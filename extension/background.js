@@ -43,7 +43,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return false;
   const utils = globalThis.SDUtils;
   if (msg.action === 'status') {
-    if (isTopDocumentFrame(sender) && Object.hasOwn(BADGES, msg.state) &&
+    if (isTopDocumentFrame(sender) && typeof msg.state === 'string' && Object.hasOwn(BADGES, msg.state) &&
         (msg.state === 'idle' || utils.getDocumentId(sender.url))) setBadge(sender.tab.id, msg.state);
     return false;
   }
@@ -52,7 +52,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   let error = '';
   if (!isTopDocumentFrame(sender) || !documentId || msg.documentId !== documentId) {
     error = 'The download request did not come from the current StudyDrive document.';
-  } else if (!utils.normalizeSourceUrl(msg.sourceUrl) || utils.normalizeSourceUrl(msg.sourceUrl) !== msg.sourceUrl) {
+  } else if (!msg.sourceUrl || utils.normalizeSourceUrl(msg.sourceUrl) !== msg.sourceUrl) {
     error = 'Invalid preview source.';
   } else if (typeof msg.filename !== 'string' || msg.filename.length > 180 || utils.sanitizeFilename(msg.filename) !== msg.filename) {
     error = 'Invalid PDF filename.';

@@ -12,9 +12,17 @@
   let error = '';
   let errorCode = '';
 
-  // Codes let the isolated UI show localized, friendly text; `error` stays as technical detail.
-  function captureError(code, message) {
-    return Object.assign(new Error(message), { code });
+  // Only our own diagnostics are safe to display or log. Reader errors can include signed URLs.
+  class CaptureError extends Error {
+    constructor(code, message) {
+      super(message);
+      this.code = code;
+    }
+  }
+
+  function safeFailure(failure) {
+    return failure instanceof CaptureError ? failure :
+      new CaptureError('readFailed', 'Could not read the PDF preview. Reload the document to try again.');
   }
 
   function emitStatus() {
@@ -33,15 +41,20 @@
 
   function cancelActiveRead() {
     if (!activeRead) return;
-    activeRead.cancelled = true;
-    activeRead.reader?.cancel().catch(() => console.warn('[SD] Could not cancel the old PDF capture.'));
+    const { reader } = activeRead;
     activeRead = null;
+    reader?.cancel().catch(() => console.warn('[SD] Could not cancel the old PDF capture.'));
   }
 
   function syncDocument() {
     const nextId = utils.getDocumentId(location.href);
-    const next = utils.getDocumentMetadata(window.sdWindow?.document, location.href);
-    if (nextId !== documentId || next?.sourceUrl !== metadata?.sourceUrl || next?.filename !== metadata?.filename) {
+    let next = null;
+    try {
+      if (nextId) next = utils.getDocumentMetadata(window.sdWindow?.document, location.href);
+    } catch {
+      // Unreadable page metadata invalidates the capture, but must never break the viewer.
+    }
+    if (nextId !== documentId || next?.sourceUrl !== metadata?.sourceUrl) {
       if (nextId !== documentId) routeVersion++;
       documentId = nextId;
       metadata = next;
@@ -49,6 +62,25 @@
       buffer = null;
       cancelActiveRead();
       setStatus('waiting');
+    } else if (next?.filename !== metadata?.filename) {
+      // The title can arrive after the preview. Only the export name has changed.
+      metadata = next;
+      emitStatus();
+    }
+  }
+
+  function requestUrl(input, xhrMethod) {
+    try {
+      if (xhrMethod !== undefined) {
+        if (typeof xhrMethod !== 'string' || xhrMethod.toUpperCase() === 'HEAD') return '';
+      } else if (input instanceof Request) {
+        return input.url;
+      }
+      if (input instanceof URL) return input.href;
+      if (typeof input !== 'string') return '';
+      return new URL(input, window.document?.baseURI || location.href).href;
+    } catch {
+      return '';
     }
   }
 
@@ -73,7 +105,7 @@
 
   function beginCapture(request, status, headers) {
     if (!matchesRequest(request)) return null;
-    if (status === 206 || headers('content-range')) {
+    if (status === 206 || headers('content-range') !== null) {
       if (!activeRead) setStatus('error', 'Only part of the PDF was loaded. A complete preview response is required.', 'partial');
       return null;
     }
@@ -90,7 +122,7 @@
     // and prevent the replaced reader's completion or failure from changing its state.
     cancelActiveRead();
     // Content-Length is only a progress hint; it may describe compressed bytes.
-    activeRead = { version, cancelled: false, reader: null, received: 0, reported: 0,
+    activeRead = { reader: null, received: 0, reported: 0,
       total: Number.isSafeInteger(total) && total > 0 ? total : 0 };
     setStatus('loading');
     return activeRead;
@@ -98,21 +130,22 @@
 
   function isCurrent(ticket) {
     syncDocument();
-    return !ticket.cancelled && ticket.version === version;
+    return activeRead === ticket;
   }
 
   function rememberPdf(bytes, ticket) {
     if (!isCurrent(ticket)) return;
-    if (bytes.byteLength > utils.MAX_PDF_BYTES) throw captureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
-    if (!utils.isCompletePdf(bytes)) throw captureError('incomplete', 'The preview did not contain a complete PDF. Reload the document to try again.');
+    if (bytes.byteLength > utils.MAX_PDF_BYTES) throw new CaptureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
+    if (!utils.isCompletePdf(bytes)) throw new CaptureError('incomplete', 'The preview did not contain a complete PDF. Reload the document to try again.');
     buffer = bytes;
     setStatus('ready');
   }
 
   function captureFailed(ticket, failure) {
     if (isCurrent(ticket)) {
-      console.warn('[SD] PDF capture failed:', failure.message);
-      setStatus('error', failure.message || 'Could not read the PDF preview. Reload the document to try again.', failure.code);
+      const { code, message } = safeFailure(failure);
+      console.warn('[SD] PDF capture failed:', message);
+      setStatus('error', message, code);
     }
   }
 
@@ -126,7 +159,6 @@
 
   async function readResponse(response, ticket) {
     try {
-      if (!response.body) throw captureError('unsupported', 'The preview response has no readable body.');
       const reader = response.body.getReader();
       ticket.reader = reader;
       const chunks = [];
@@ -140,7 +172,7 @@
           if (size > utils.MAX_PDF_BYTES) {
             // Do not await cancellation of a clone: the page may still be reading its branch.
             reader.cancel().catch(() => console.warn('[SD] Could not stop an oversized PDF capture.'));
-            throw captureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
+            throw new CaptureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
           }
           chunks.push(value);
           reportProgress(ticket, size);
@@ -163,7 +195,9 @@
 
   const originalFetch = window.fetch;
   window.fetch = async function (...args) {
-    const request = requestContext(typeof args[0] === 'string' ? new URL(args[0], location.href).href : String(args[0]?.url || args[0]));
+    const url = requestUrl(args[0]);
+    if (!url) return originalFetch.apply(this, args);
+    const request = requestContext(url);
     let response;
     try {
       response = await originalFetch.apply(this, args);
@@ -173,6 +207,8 @@
     }
     let ticket;
     try {
+      // HEAD has no body. Inspect the response without reading the viewer's fetch options again.
+      if (response.status === 200 && response.body === null) return response;
       ticket = beginCapture(request, response.status, name => response.headers.get(name));
       if (ticket) void readResponse(response.clone(), ticket);
     } catch (failure) {
@@ -189,12 +225,15 @@
   const originalSend = XMLHttpRequest.prototype.send;
   XMLHttpRequest.prototype.open = function (method, url, ...rest) {
     const result = originalOpen.call(this, method, url, ...rest);
-    requests.set(this, { url: new URL(String(url), location.href).href });
+    const href = requestUrl(url, method);
+    if (href) requests.set(this, { url: href });
+    else requests.delete(this);
     return result;
   };
   XMLHttpRequest.prototype.send = function (...args) {
     const request = requests.get(this);
-    if (request) Object.assign(request, requestContext(request.url));
+    if (!request) return originalSend.apply(this, args);
+    Object.assign(request, requestContext(request.url));
     if (!listening.has(this)) {
       listening.add(this);
       for (const event of ['error', 'abort', 'timeout']) {
@@ -210,9 +249,9 @@
         void (async () => {
           try {
             const data = this.response;
-            if (!(data instanceof Blob || data instanceof ArrayBuffer)) throw captureError('unsupported', 'The preview used an unsupported response format.');
+            if (!(data instanceof Blob || data instanceof ArrayBuffer)) throw new CaptureError('unsupported', 'The preview used an unsupported response format.');
             const size = data instanceof Blob ? data.size : data.byteLength;
-            if (size > utils.MAX_PDF_BYTES) throw captureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
+            if (size > utils.MAX_PDF_BYTES) throw new CaptureError('tooLarge', 'The PDF exceeds the 40 MiB download limit.');
             // Own the bytes before the viewer mutates or transfers its response to a worker.
             const bytes = data instanceof Blob ? await data.arrayBuffer() : data.slice(0);
             rememberPdf(bytes, ticket);
@@ -231,22 +270,23 @@
     const detail = utils.parseEventDetail(event.detail);
     if (!detail || typeof detail.requestId !== 'string' || detail.requestId.length > 80) return;
     syncDocument();
-    const snapshot = { ...metadata, version };
+    const snapshot = metadata;
     let result;
     let ownsExport = false;
     try {
-      if (!metadata || detail.documentId !== documentId || detail.sourceUrl !== metadata.sourceUrl) throw captureError('changed', 'The document changed. Please try again.');
-      if (!buffer) throw captureError(errorCode || 'notReady', error || 'Wait for a complete PDF preview to load.');
-      if (exporting) throw captureError('busy', 'A PDF export is already in progress.');
+      if (!metadata || detail.documentId !== documentId || detail.sourceUrl !== metadata.sourceUrl) throw new CaptureError('changed', 'The document changed. Please try again.');
+      if (!buffer) throw new CaptureError(errorCode || 'notReady', error || 'Wait for a complete PDF preview to load.');
+      if (exporting) throw new CaptureError('busy', 'A PDF export is already in progress.');
       exporting = true;
       ownsExport = true;
       const size = buffer.byteLength;
       const base64 = await utils.arrayBufferToBase64(buffer);
       syncDocument();
-      if (snapshot.version !== version) throw captureError('changed', 'The document changed during export.');
+      if (snapshot !== metadata) throw new CaptureError('changed', 'The document changed during export.');
       result = { documentId, sourceUrl: metadata.sourceUrl, filename: metadata.filename, base64, size };
     } catch (failure) {
-      result = { error: failure.message || 'Could not prepare the PDF. Please try again.', errorCode: failure.code || 'readFailed' };
+      const { code, message } = safeFailure(failure);
+      result = { error: message, errorCode: code };
     } finally {
       if (ownsExport) exporting = false;
     }
